@@ -1,0 +1,1183 @@
+# === Step 1 (fixed): Read TMY → detect/synthesize time → hourly aggregation → slice 3/15–8/14 → generate key ===
+PATH_TMY = None   # e.g.: r"D:\data\tmy_53.948_-1.026_2005_2023 (1).xlsx"
+OUT_DIR  = "./prepared"
+
+import os, re
+import pandas as pd
+import numpy as np
+from pathlib import Path
+
+os.makedirs(OUT_DIR, exist_ok=True)
+pd.set_option("display.max_columns", 200)
+
+# ---------- File location ----------
+def find_file(patterns, base="."):
+    if isinstance(patterns, str): patterns = [patterns]
+    base = Path(base)
+    for p in patterns:
+        pp = Path(p).expanduser()
+        if pp.exists(): return pp
+    for patt in patterns:
+        for p in base.rglob(patt):
+            if p.is_file(): return p
+    return None
+
+if PATH_TMY is None:
+    tmy_path = find_file(["*tmy*.xls*", "*pvgis*.xls*", "*Timeseries*.csv", "*tmy*.csv"], base=".")
+else:
+    tmy_path = Path(PATH_TMY)
+if not (tmy_path and tmy_path.exists()):
+    raise FileNotFoundError("TMY file not found. Set PATH_TMY or place the file in the current directory/subdirectory.")
+print(f"[INFO] TMY -> {tmy_path}")
+
+# ---------- Utilities ----------
+def flatten_columns(cols):
+    if isinstance(cols, pd.MultiIndex):
+        return ["|".join([str(x) for x in tup]).strip() for tup in cols]
+    return [str(c).strip() for c in cols]
+
+def resample_hourly(df: pd.DataFrame, tcol: str) -> pd.DataFrame:
+    df = df.copy()
+    df[tcol] = pd.to_datetime(df[tcol], errors="coerce")
+    df = df.dropna(subset=[tcol]).set_index(tcol).sort_index()
+    df = df.resample("h").mean(numeric_only=True).reset_index()
+    return df
+
+def subset_mar15_aug14(ts: pd.Series):
+    ts = pd.to_datetime(ts); m = ts.dt.month
+    return ((m==3) & (ts.dt.day>=15)) | (m.isin([4,5,6,7])) | ((m==8) & (ts.dt.day<=14))
+
+def add_key(df: pd.DataFrame, tcol="__time__", key="key"):
+    df = df.copy(); t = pd.to_datetime(df[tcol])
+    df[key] = t.dt.strftime("%m-%d %H:00")
+    df["month"], df["day"], df["hour"] = t.dt.month, t.dt.day, t.dt.hour
+    return df
+
+def to_dt_try(s: pd.Series):
+    out = pd.to_datetime(s, errors="coerce", infer_datetime_format=True)
+    if out.notna().mean() < 0.5:
+        out = pd.to_datetime(s, errors="coerce", dayfirst=True, infer_datetime_format=True)
+    if out.notna().mean() < 0.5 and pd.api.types.is_numeric_dtype(s):
+        # Skip Excel serial/epoch for now; avoid misclassifying SP.
+        pass
+    return out
+
+def is_plausible_time(ts: pd.Series) -> bool:
+    ts = pd.to_datetime(ts, errors="coerce")
+    if ts.notna().mean() < 0.9: 
+        return False
+    # Monotonic increasing & roughly 1-hour step
+    d = ts.sort_values().diff().dropna()
+    if (d.dt.total_seconds() <= 0).any(): 
+        return False
+    # At least 70% of steps are 1 hour
+    if (np.isclose(d.dt.total_seconds()/3600, 1.0, atol=1e-6)).mean() < 0.7:
+        return False
+    # Reasonable year range
+    tmin, tmax = ts.min(), ts.max()
+    if not (pd.Timestamp("2000-01-01") <= tmin <= pd.Timestamp("2035-12-31")): 
+        return False
+    if not (pd.Timestamp("2000-01-01") <= tmax <= pd.Timestamp("2035-12-31")): 
+        return False
+    return True
+
+PVGIS_HINTS = ["G(h)", "Gb(n)", "Gd(h)", "IR(h)", "WS10m", "WD10m", "SP", "RH", "T2m"]
+
+def read_sheet_variants(path: Path, sheet: str, max_scan=120):
+    raw = pd.read_excel(path, sheet_name=sheet, header=None)
+    # Candidate headers: top 6 rows with most non-empty cells + alphabetic characters
+    scores=[]
+    for r in range(min(max_scan, len(raw))):
+        row = raw.iloc[r].astype(str)
+        non_empty = (~row.isna() & (row.str.strip()!="")).mean()
+        has_alpha = row.str.contains(r"[A-Za-z中文]", regex=True).mean()
+        scores.append((r, non_empty + has_alpha))
+    scores.sort(key=lambda x: x[1], reverse=True)
+    header_rows = [r for r,_ in scores[:6]]
+    variants=[]
+    for h in header_rows:
+        for header in ([h], [h, h+1]):
+            try:
+                df = pd.read_excel(path, sheet_name=sheet, header=header)
+                df = df.loc[:, ~df.columns.astype(str).str.contains("^Unnamed", case=False, na=False)]
+                df = df.dropna(axis=1, how="all").dropna(how="all")
+                df.columns = flatten_columns(df.columns)
+                # Pick the table that looks more like PVGIS
+                score = sum(any(tok in c for tok in PVGIS_HINTS) for c in df.columns)
+                variants.append((tuple(header), df, score))
+            except Exception:
+                pass
+    # Prefer the one with the most typical columns
+    variants.sort(key=lambda x: x[2], reverse=True)
+    return variants
+
+# ---------- Read & select data table ----------
+if tmy_path.suffix.lower() in [".xlsx",".xls",".xlsm"]:
+    xls = pd.ExcelFile(tmy_path)
+    print("[Sheets]", xls.sheet_names)
+    best_df, best_hdr, best_score = None, None, -1
+    for sh in xls.sheet_names:
+        for hdr, df, sc in read_sheet_variants(tmy_path, sh):
+            if sc > best_score:
+                best_df, best_hdr, best_score = df, (sh, hdr), sc
+    if best_df is None:
+        raise RuntimeError("Failed to read a data table from any worksheet.")
+    df0 = best_df
+    print(f"[CHOOSE] sheet={best_hdr[0]} header={best_hdr[1]} pv-score={best_score}")
+else:
+    df0 = pd.read_csv(tmy_path, comment="#", sep=None, engine="python")
+    df0 = df0.dropna(axis=1, how="all").dropna(how="all")
+    df0.columns = flatten_columns(df0.columns)
+    print("[CHOOSE] CSV")
+
+# ---------- Detect or synthesize time column ----------
+cols = list(df0.columns)
+time_candidates = []
+# 1) Columns containing time/date/timestamp first
+for c in cols:
+    lc = c.lower()
+    if any(k in lc for k in ["time","date","datetime","timestamp","日期","时间","时刻"]):
+        time_candidates.append(c)
+# 2) Try all columns as well (but validate plausibility later)
+for c in cols:
+    if c not in time_candidates:
+        time_candidates.append(c)
+
+ts_plausible = None; src = None
+for c in time_candidates:
+    s = to_dt_try(df0[c])
+    if is_plausible_time(s):
+        ts_plausible, src = s, f"column:{c}"
+        break
+
+if ts_plausible is None:
+    # Synthesize a time index (avoid getting stuck by misclassification like SP)
+    n = len(df0)
+    # If it's clearly an hourly long table, use an hourly sequence starting from 2021-01-01; otherwise generate an equally long hourly sequence as well
+    start = pd.Timestamp("2021-01-01 00:00:00")
+    ts_plausible = pd.date_range(start, periods=n, freq="h")
+    src = f"synthetic:{start.date()}+{n}h"
+print(f"[TIME] source -> {src}")
+
+# ---------- Generate hourly data, subset, add key ----------
+tmy = df0.copy()
+tmy["__time__"] = pd.to_datetime(ts_plausible)
+tmy = resample_hourly(tmy, "__time__")
+tmy = tmy.loc[subset_mar15_aug14(tmy["__time__"])].copy()
+tmy = add_key(tmy, "__time__", "key")
+
+print("\n[TMY result]")
+print("  rows        =", len(tmy))
+print("  unique keys =", tmy["key"].nunique())
+print("  time range  =", tmy['__time__'].min(), "→", tmy['__time__'].max())
+
+# ---------- Save & optional overlap stats ----------
+p_tmy = str(Path(OUT_DIR) / "prepared_tmy.parquet")
+tmy.to_parquet(p_tmy, index=False)
+print("Saved:", p_tmy)
+
+p_real = Path(OUT_DIR) / "prepared_real.parquet"
+if p_real.exists():
+    real = pd.read_parquet(p_real)
+    overlap = len(set(tmy["key"]).intersection(set(real["key"])))
+    print(f"Overlap keys = {overlap} / real={real['key'].nunique()} / tmy={tmy['key'].nunique()}")
+
+# Preview
+display(tmy.head(12))
+
+# =========================
+# STEP 2 — Feature engineering + alignment + normalisation + sliding window
+# Notes:
+#   - Read Step 1 outputs: prepared_tmy.parquet / prepared_real.parquet
+#   - Use Real's "Total(kWh)" (or auto-convert "Total(Wh)") as y
+#   - Use TMY meteorological columns as X, plus hourly sine/cosine time features
+#   - Build sliding-window data (lookback=24, horizon=1; can be changed)
+#   - Split train/val/test by chronological order (0.7/0.15/0.15); fit normalisation on train only
+#   - Output ./prepared/dataset_windows.npz for the next training step
+# =========================
+
+from pathlib import Path
+import json, os
+import numpy as np
+import pandas as pd
+
+DATA_DIR = Path("./prepared")
+PATH_TMY  = DATA_DIR / "prepared_tmy.parquet"
+PATH_REAL = DATA_DIR / "prepared_real.parquet"
+OUT_NPZ   = DATA_DIR / "dataset_windows.npz"
+OUT_META  = DATA_DIR / "dataset_meta.json"
+
+LOOKBACK = 24   # past 24 hours
+HORIZON  = 1    # predict the next 1 hour
+TRAIN_FRAC = 0.70
+VAL_FRAC   = 0.15  # the remaining 0.15 is the test set
+
+assert PATH_TMY.exists(),  f"Not found {PATH_TMY}"
+assert PATH_REAL.exists(), f"Not found {PATH_REAL}"
+
+tmy  = pd.read_parquet(PATH_TMY)
+real = pd.read_parquet(PATH_REAL)
+
+# ---------- 1) Select target column y: prefer Total(kWh), otherwise Total(Wh)/1000 ----------
+def find_target_col(df: pd.DataFrame):
+    pairs = [(c, str(c).lower()) for c in df.columns]
+    # Prefer kWh
+    for c, lc in pairs:
+        if "kwh" in lc and any(k in lc for k in ["total", "energy", "production"]):
+            return c, 1.0
+    # Next: Wh -> kWh
+    for c, lc in pairs:
+        if ("wh" in lc) and any(k in lc for k in ["total", "energy", "production"]):
+            return c, 1/1000.0
+    # Fallback: pick a column containing kwh
+    for c, lc in pairs:
+        if "kwh" in lc:
+            return c, 1.0
+    raise RuntimeError("No usable Total(kWh)/Total(Wh) column found in the real dataset.")
+
+target_col, target_scale = find_target_col(real)
+print(f"[INFO] target -> {target_col}  (scale={target_scale} to kWh)")
+
+# ---------- 2) Align by key (ignore year), keep the real timeline ----------
+# Keep the chronological order of real, and merge TMY meteorological features by key
+t_keep = real[["__time__", "key"]].copy()
+y = (pd.to_numeric(real[target_col], errors="coerce") * target_scale).astype(float)
+df = t_keep.join(y.rename("y"))
+tmy_feat = tmy.drop(columns=[c for c in ["__time__"] if c in tmy.columns])
+
+df = df.merge(tmy_feat, on="key", how="left", suffixes=("", ""))
+
+# ---------- 3) Choose feature columns (TMY meteorological columns + time features) ----------
+# Common PVGIS columns: RH, G(h), Gb(n), Gd(h), IR(h), WS10m, WD10m, SP, T2m, etc.
+CAND_FEATURES = ["RH", "G(h)", "Gb(n)", "Gd(h)", "IR(h)", "WS10m", "WD10m", "SP", "T2m"]
+feature_cols = [c for c in CAND_FEATURES if c in df.columns]
+
+# Time features (based on the real timeline)
+tt = pd.to_datetime(df["__time__"])
+df["hour"] = tt.dt.hour.astype(int)
+df["hour_sin"] = np.sin(2*np.pi*df["hour"]/24.0)
+df["hour_cos"] = np.cos(2*np.pi*df["hour"]/24.0)
+
+time_feats = ["hour_sin", "hour_cos"]  # the raw hour column can be omitted; sin/cos are smoother
+feature_cols = feature_cols + time_feats
+if not feature_cols:
+    raise RuntimeError("No usable meteorological columns found in TMY; please check the Step 1 outputs.")
+
+print(f"[INFO] features({len(feature_cols)}): {feature_cols}")
+
+# ---------- 4) Missing-value handling: linear interpolation + fill at both ends ----------
+X = df[feature_cols].astype(float)
+X = X.interpolate(limit_direction="both")
+y = df["y"].astype(float)
+y = y.interpolate(limit_direction="both")
+
+# ---------- 5) Split indices for train/val/test (by chronological order) ----------
+N = len(df)
+split_tr  = int(N * TRAIN_FRAC)
+split_val = int(N * (TRAIN_FRAC + VAL_FRAC))
+print(f"[INFO] split index -> train < {split_tr}, val < {split_val}, test >= {split_val}")
+
+# ---------- 6) Fit MinMax normalisation (0–1) on the training segment only ----------
+eps = 1e-9
+X_tr_fit = X.iloc[:split_tr]
+x_min = X_tr_fit.min(axis=0)
+x_max = X_tr_fit.max(axis=0)
+X_scaled = (X - x_min) / (x_max - x_min + eps)
+
+y_tr_fit = y.iloc[:split_tr]
+y_min = y_tr_fit.min()
+y_max = y_tr_fit.max()
+y_scaled = (y - y_min) / (y_max - y_min + eps)
+
+scaler = {
+    "x_min": x_min.to_dict(),
+    "x_max": x_max.to_dict(),
+    "y_min": float(y_min),
+    "y_max": float(y_max),
+    "eps": eps,
+    "feature_cols": feature_cols,
+    "target_col": target_col,
+    "target_scale_to_kWh": target_scale,
+    "lookback": LOOKBACK,
+    "horizon": HORIZON,
+    "splits": {"train": split_tr, "val": split_val, "total": N}
+}
+
+# ---------- 7) Build sliding-window samples ----------
+def make_windows(X2: pd.DataFrame, y2: pd.Series, lookback: int, horizon: int):
+    X_np = X2.values.astype(np.float32)
+    y_np = y2.values.astype(np.float32)
+    xs, ys, ends = [], [], []
+    L = len(X2)
+    for end in range(lookback, L - horizon + 1):
+        xs.append(X_np[end - lookback:end, :])
+        ys.append(y_np[end:end + horizon])
+        ends.append(end)  # this window's "end index", used for split assignment
+    xs = np.stack(xs, axis=0) if xs else np.empty((0, lookback, X_np.shape[1]), dtype=np.float32)
+    ys = np.stack(ys, axis=0) if ys else np.empty((0, horizon), dtype=np.float32)
+    ends = np.array(ends, dtype=np.int32)
+    return xs, ys, ends
+
+X_all, Y_all, end_idx = make_windows(X_scaled, y_scaled, LOOKBACK, HORIZON)
+
+# Split by window end index (ensure chronological order is preserved)
+i_tr  = (end_idx <  split_tr)
+i_val = (end_idx >= split_tr) & (end_idx < split_val)
+i_te  = (end_idx >= split_val)
+
+Xtr, Ytr = X_all[i_tr],  Y_all[i_tr]
+Xval, Yval = X_all[i_val], Y_all[i_val]
+Xte,  Yte  = X_all[i_te],  Y_all[i_te]
+
+print(f"[SHAPE] Xtr={Xtr.shape}, Ytr={Ytr.shape} | Xval={Xval.shape}, Yval={Yval.shape} | Xte={Xte.shape}, Yte={Yte.shape}")
+
+# ---------- 8) Save data and metadata ----------
+np.savez_compressed(OUT_NPZ, 
+    Xtr=Xtr, Ytr=Ytr, 
+    Xval=Xval, Yval=Yval, 
+    Xte=Xte,  Yte=Yte,
+    feature_cols=np.array(feature_cols, dtype=object)
+)
+with open(OUT_META, "w", encoding="utf-8") as f:
+    json.dump(scaler, f, ensure_ascii=False, indent=2)
+
+print(f"\n✅ STEP 2 done: saved {OUT_NPZ} and {OUT_META}")
+print("  - Fitted MinMax (0–1) normalisation on the training set")
+print("  - Sliding window: lookback=%d, horizon=%d" % (LOOKBACK, HORIZON))
+print("  - Subsequent training can directly read the above .npz and .json")
+# =========================
+# STEP 3 — Train LSTM (save best weights & predictions)
+# Read Step 2 outputs: prepared/dataset_windows.npz and prepared/dataset_meta.json
+# Outputs:
+#   - prepared/lstm_best.pt                (best model weights)
+#   - prepared/lstm_preds_all.npz          (full predictions/ground truth, de-normalised to kWh)
+#   - Console print: RMSE and MAPE for Train/Val/Test (with daytime mask)
+# =========================
+# STEP 3 — Train LSTM (save best weights & predictions)
+# Read Step 2 outputs: prepared/dataset_windows.npz and prepared/dataset_meta.json
+# Outputs:
+#   - prepared/lstm_best.pt                (best model weights)
+#   - prepared/lstm_preds_all.npz          (full predictions/ground truth, de-normalised to kWh)
+#   - Console print: RMSE and MAPE for Train/Val/Test (with daytime mask)
+# =========================
+
+import json, math
+from pathlib import Path
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import TensorDataset, DataLoader
+
+DATA_DIR = Path("./prepared")
+NPZ_PATH = DATA_DIR / "dataset_windows.npz"
+META_PATH= DATA_DIR / "dataset_meta.json"
+BEST_WTS = DATA_DIR / "lstm_best.pt"
+PREDS_NPZ= DATA_DIR / "lstm_preds_all.npz"
+
+assert NPZ_PATH.exists() and META_PATH.exists(), "Missing data files generated in Step 2."
+
+# ---------- 1) Load data & metadata ----------
+npz  = np.load(NPZ_PATH, allow_pickle=True)
+Xtr, Ytr = npz["Xtr"], npz["Ytr"]
+Xval, Yval = npz["Xval"], npz["Yval"]
+Xte,  Yte  = npz["Xte"],  npz["Yte"]
+feature_cols = list(npz["feature_cols"])
+
+meta = json.loads(META_PATH.read_text(encoding="utf-8"))
+lookback = meta["lookback"]; horizon = meta["horizon"]
+x_min, x_max = meta["x_min"], meta["x_max"]
+y_min, y_max = meta["y_min"], meta["y_max"]; eps = meta["eps"]
+
+n_feat = Xtr.shape[-1]
+assert horizon == 1, "This cell assumes horizon=1 by default. Tell me if you need multi-step forecasting."
+
+def inv_y(y_scaled):
+    return y_scaled * (y_max - y_min + eps) + y_min
+
+# ---------- 2) Build PyTorch data pipeline ----------
+def to_loader(X, Y, bs=256, shuffle=True):
+    X_t = torch.from_numpy(X).float()
+    Y_t = torch.from_numpy(Y).float().view(-1, horizon)
+    return DataLoader(TensorDataset(X_t, Y_t), batch_size=bs, shuffle=shuffle, drop_last=False)
+
+train_loader = to_loader(Xtr, Ytr, bs=256, shuffle=True)
+val_loader   = to_loader(Xval, Yval, bs=256, shuffle=False)
+test_loader  = to_loader(Xte,  Yte,  bs=256, shuffle=False)
+
+# ---------- 3) Define LSTM model ----------
+class LSTMModel(nn.Module):
+    def __init__(self, in_dim, hidden=64, layers=1, dropout=0.0, horizon=1):
+        super().__init__()
+        self.lstm = nn.LSTM(input_size=in_dim, hidden_size=hidden, num_layers=layers,
+                            batch_first=True, dropout=dropout if layers>1 else 0.0)
+        self.head = nn.Linear(hidden, horizon)
+    def forward(self, x):
+        # x: (B, T, F)
+        out, _ = self.lstm(x)             # (B, T, H)
+        h_last = out[:, -1, :]            # take the last time step
+        y = self.head(h_last)             # (B, horizon)
+        return y
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model = LSTMModel(in_dim=n_feat, hidden=64, layers=1, dropout=0.0, horizon=horizon).to(device)
+
+# ---------- 4) Training (early stopping) ----------
+crit = nn.MSELoss()
+opt  = torch.optim.Adam(model.parameters(), lr=1e-3)
+best_val, patience, MAX_PATIENCE = float("inf"), 10, 10
+EPOCHS = 100
+
+def run_epoch(loader, train=True):
+    model.train(train)
+    tot, n = 0.0, 0
+    for xb, yb in loader:
+        xb, yb = xb.to(device), yb.to(device)
+        with torch.set_grad_enabled(train):
+            pred = model(xb)
+            loss = crit(pred, yb)
+        if train:
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        bs = xb.size(0); tot += loss.item() * bs; n += bs
+    return tot / max(n,1)
+
+for ep in range(1, EPOCHS+1):
+    tr = run_epoch(train_loader, train=True)
+    va = run_epoch(val_loader, train=False)
+    if va < best_val - 1e-6:
+        best_val, patience = va, MAX_PATIENCE
+        torch.save(model.state_dict(), BEST_WTS)
+    else:
+        patience -= 1
+    print(f"[LSTM] Epoch {ep:03d} | train MSE {tr:.6f} | val MSE {va:.6f} | best {best_val:.6f} | patience {patience}")
+    if patience == 0:
+        print("Early stop."); break
+
+# ---------- 5) Load best weights and predict on the three splits ----------
+model.load_state_dict(torch.load(BEST_WTS, map_location=device))
+model.eval()
+
+@torch.no_grad()
+def predict(loader):
+    preds, gts = [], []
+    for xb, yb in loader:
+        xb = xb.to(device)
+        pb = model(xb).cpu().numpy()
+        preds.append(pb.reshape(-1, horizon))
+        gts.append(yb.numpy().reshape(-1, horizon))
+    P = np.concatenate(preds, axis=0)   # in normalised space
+    G = np.concatenate(gts, axis=0)
+    return P, G
+
+P_tr, G_tr = predict(train_loader)
+P_va, G_va = predict(val_loader)
+P_te, G_te = predict(test_loader)
+
+# De-normalise back to kWh
+P_tr_kwh, G_tr_kwh = inv_y(P_tr), inv_y(G_tr)
+P_va_kwh, G_va_kwh = inv_y(P_va), inv_y(G_va)
+P_te_kwh, G_te_kwh = inv_y(P_te), inv_y(G_te)
+
+# ---------- 6) Metrics (RMSE, MAPE), with a "daytime mask" ----------
+def rmse(a,b): return float(np.sqrt(np.mean((a-b)**2)))
+def mape(a,b, eps=1e-6): 
+    return float(np.mean(np.abs((a-b) / (np.abs(b)+eps))) * 100.0)
+
+def day_mask(y, thr=None):
+    # Near-zero night-time power distorts MAPE; by default thr uses the 10th percentile (>0) of y from the training set
+    if thr is None:
+        pos = G_tr_kwh[:,0]
+        thr = max(1e-3, float(np.quantile(pos[pos>0], 0.10))) if (pos>0).any() else 0.05
+    return (y[:,0] > thr), thr
+
+def report_split(name, P, G):
+    mask, thr = day_mask(G)
+    print(f"\n[{name}]  -- threshold for day mask ≈ {thr:.4f} kWh")
+    print(f"  All-hour:  RMSE={rmse(P[:,0], G[:,0]):.4f} | MAPE={mape(P[:,0], G[:,0]):.2f}%")
+    print(f"  Day-only:  RMSE={rmse(P[mask,0], G[mask,0]):.4f} | MAPE={mape(P[mask,0], G[mask,0]):.2f}%")
+
+print("\n===== LSTM Performance (kWh) =====")
+report_split("Train", P_tr_kwh, G_tr_kwh)
+report_split("Val",   P_va_kwh, G_va_kwh)
+report_split("Test",  P_te_kwh, G_te_kwh)
+
+# ---------- 7) Save predictions (for later reuse in three-panel plots) ----------
+np.savez_compressed(PREDS_NPZ,
+    P_tr=P_tr_kwh, G_tr=G_tr_kwh,
+    P_va=P_va_kwh, G_va=G_va_kwh,
+    P_te=P_te_kwh, G_te=G_te_kwh,
+    feature_cols=np.array(feature_cols, dtype=object),
+    lookback=lookback, horizon=horizon
+)
+
+print(f"\n✅ STEP 3 done:")
+print(f"  - Best weights saved: {BEST_WTS}")
+print(f"  - Predictions saved: {PREDS_NPZ}")
+print("Next: Step 4 (CNN).")
+# =========================
+# STEP 4 — Train CNN (1D temporal convolution) — revised
+# Outputs:
+#   - prepared/cnn_best.pt
+#   - prepared/cnn_preds_all.npz  (de-normalised to kWh)
+#   - Console print of Train/Val/Test RMSE & MAPE (with daytime mask)
+# =========================
+
+import json
+from pathlib import Path
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import TensorDataset, DataLoader
+
+DATA_DIR = Path("./prepared")
+NPZ_PATH = DATA_DIR / "dataset_windows.npz"
+META_PATH= DATA_DIR / "dataset_meta.json"
+BEST_WTS = DATA_DIR / "cnn_best.pt"
+PREDS_NPZ= DATA_DIR / "cnn_preds_all.npz"
+
+assert NPZ_PATH.exists() and META_PATH.exists(), "Missing data files generated in Step 2."
+
+# ---------- 1) Load data ----------
+npz  = np.load(NPZ_PATH, allow_pickle=True)
+Xtr, Ytr = npz["Xtr"], npz["Ytr"]
+Xval, Yval = npz["Xval"], npz["Yval"]
+Xte,  Yte  = npz["Xte"],  npz["Yte"]
+feature_cols = list(npz["feature_cols"])
+
+meta = json.loads(META_PATH.read_text(encoding="utf-8"))
+lookback = meta["lookback"]; horizon = meta["horizon"]
+y_min, y_max = meta["y_min"], meta["y_max"]; eps = meta["eps"]
+
+assert horizon == 1, "This cell assumes horizon=1 by default."
+
+def inv_y(y_scaled):
+    return y_scaled * (y_max - y_min + eps) + y_min
+
+# ---------- 2) DataLoader ----------
+def to_loader(X, Y, bs=256, shuffle=True):
+    # CNN expects (B, C, T); here we treat features as channels C and time length as T
+    X_t = torch.from_numpy(X).float().permute(0, 2, 1)  # (B, T, F) -> (B, F, T)
+    Y_t = torch.from_numpy(Y).float().view(-1, horizon)
+    return DataLoader(TensorDataset(X_t, Y_t), batch_size=bs, shuffle=shuffle, drop_last=False)
+
+train_loader = to_loader(Xtr, Ytr, bs=256, shuffle=True)
+val_loader   = to_loader(Xval, Yval, bs=256, shuffle=False)
+test_loader  = to_loader(Xte,  Yte,  bs=256, shuffle=False)
+
+n_feat = Xtr.shape[-1]
+
+# ---------- 3) Define 1D CNN ----------
+class CNN1D(nn.Module):
+    def __init__(self, in_ch, horizon=1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv1d(in_channels=in_ch, out_channels=64, kernel_size=5, padding=2),
+            nn.ReLU(),
+            nn.BatchNorm1d(64),
+            nn.Conv1d(64, 64, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.BatchNorm1d(64),
+            nn.Conv1d(64, 128, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool1d(1)  # -> (B, 128, 1)
+        )
+        self.head = nn.Linear(128, horizon)
+
+    def forward(self, x):           # x: (B, C, T)
+        h = self.net(x).squeeze(-1) # (B, 128)
+        y = self.head(h)            # (B, horizon)
+        return y
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model = CNN1D(in_ch=n_feat, horizon=horizon).to(device)
+
+# ---------- 4) Training ----------
+crit = nn.MSELoss()
+opt  = torch.optim.Adam(model.parameters(), lr=1e-3)
+best_val, patience, MAX_PATIENCE = float("inf"), 10, 10
+EPOCHS = 100
+
+def run_epoch(loader, train=True):
+    model.train(train)
+    tot, n = 0.0, 0
+    for xb, yb in loader:
+        xb, yb = xb.to(device), yb.to(device)
+        with torch.set_grad_enabled(train):
+            pred = model(xb)
+            loss = crit(pred, yb)
+        if train:
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        bs = xb.size(0); tot += loss.item() * bs; n += bs
+    return tot / max(n,1)
+
+for ep in range(1, EPOCHS+1):
+    tr = run_epoch(train_loader, train=True)
+    va = run_epoch(val_loader, train=False)
+    if va < best_val - 1e-6:
+        best_val, patience = va, MAX_PATIENCE
+        torch.save(model.state_dict(), BEST_WTS)
+    else:
+        patience -= 1
+    print(f"[CNN] Epoch {ep:03d} | train MSE {tr:.6f} | val MSE {va:.6f} | best {best_val:.6f} | patience {patience}")
+    if patience == 0:
+        print("Early stop."); break
+
+# ---------- 5) Load best weights and predict ----------
+model.load_state_dict(torch.load(BEST_WTS, map_location=device))
+model.eval()
+
+@torch.no_grad()
+def predict(loader):
+    preds, gts = [], []
+    for xb, yb in loader:
+        xb = xb.to(device)
+        pb = model(xb).cpu().numpy()
+        preds.append(pb.reshape(-1, horizon))
+        gts.append(yb.numpy().reshape(-1, horizon))
+    P = np.concatenate(preds, axis=0)   # in normalised space
+    G = np.concatenate(gts, axis=0)
+    return P, G
+
+P_tr, G_tr = predict(train_loader)
+P_va, G_va = predict(val_loader)
+P_te, G_te = predict(test_loader)
+
+# De-normalise back to kWh
+P_tr_kwh, G_tr_kwh = inv_y(P_tr), inv_y(G_tr)
+P_va_kwh, G_va_kwh = inv_y(P_va), inv_y(G_va)
+P_te_kwh, G_te_kwh = inv_y(P_te), inv_y(G_te)
+
+# ---------- 6) Metrics ----------
+def rmse(a,b): return float(np.sqrt(np.mean((a-b)**2)))
+def mape(a,b, eps=1e-6): 
+    return float(np.mean(np.abs((a-b) / (np.abs(b)+eps))) * 100.0)
+
+def day_mask(y, thr=None):
+    # Use the non-zero percentile from the training set as a threshold to prevent night-time from blowing up MAPE
+    if thr is None:
+        pos = G_tr_kwh[:,0]
+        thr = max(1e-3, float(np.quantile(pos[pos>0], 0.10))) if (pos>0).any() else 0.05
+    return (y[:,0] > thr), thr
+
+def report_split(name, P, G):
+    mask, thr = day_mask(G)
+    rmse_all = rmse(P[:,0], G[:,0]); mape_all = mape(P[:,0], G[:,0])
+    if mask.any():
+        rmse_day = rmse(P[mask,0], G[mask,0])
+        mape_day = mape(P[mask,0], G[mask,0])
+    else:
+        rmse_day = float("nan"); mape_day = float("nan")
+    print(f"\n[{name}]  -- threshold for day mask ≈ {thr:.4f} kWh")
+    print(f"  All-hour:  RMSE={rmse_all:.4f} | MAPE={mape_all:.2f}%")
+    print(f"  Day-only:  RMSE={rmse_day:.4f} | MAPE={mape_day:.2f}%")
+
+print("\n===== CNN Performance (kWh) =====")
+report_split("Train", P_tr_kwh, G_tr_kwh)
+report_split("Val",   P_va_kwh, G_va_kwh)
+report_split("Test",  P_te_kwh, G_te_kwh)
+
+# ---------- 7) Save predictions ----------
+np.savez_compressed(PREDS_NPZ,
+    P_tr=P_tr_kwh, G_tr=G_tr_kwh,
+    P_va=P_va_kwh, G_va=G_va_kwh,
+    P_te=P_te_kwh, G_te=G_te_kwh,
+    feature_cols=np.array(feature_cols, dtype=object),
+    lookback=lookback, horizon=horizon
+)
+
+print(f"\n✅ STEP 4 done:")
+print(f"  - Best weights: {BEST_WTS}")
+print(f"  - Predictions: {PREDS_NPZ}")
+print("Next I will provide Step 5 (CNN-LSTM).")
+# =========================
+# STEP 5 — Train CNN-LSTM (Conv1d → LSTM)
+# Read: prepared/dataset_windows.npz, prepared/dataset_meta.json
+# Outputs:
+#   - prepared/cnnlstm_best.pt
+#   - prepared/cnnlstm_preds_all.npz  (de-normalised to kWh)
+#   - Console print of Train/Val/Test RMSE & MAPE (with daytime mask)
+# =========================
+
+import json
+from pathlib import Path
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import TensorDataset, DataLoader
+
+DATA_DIR = Path("./prepared")
+NPZ_PATH = DATA_DIR / "dataset_windows.npz"
+META_PATH= DATA_DIR / "dataset_meta.json"
+BEST_WTS = DATA_DIR / "cnnlstm_best.pt"
+PREDS_NPZ= DATA_DIR / "cnnlstm_preds_all.npz"
+
+assert NPZ_PATH.exists() and META_PATH.exists(), "Missing data files generated in Step 2."
+
+# ---------- 1) Load data ----------
+npz  = np.load(NPZ_PATH, allow_pickle=True)
+Xtr, Ytr = npz["Xtr"], npz["Ytr"]
+Xval, Yval = npz["Xval"], npz["Yval"]
+Xte,  Yte  = npz["Xte"],  npz["Yte"]
+feature_cols = list(npz["feature_cols"])
+
+meta = json.loads(META_PATH.read_text(encoding="utf-8"))
+lookback = meta["lookback"]; horizon = meta["horizon"]
+y_min, y_max = meta["y_min"], meta["y_max"]; eps = meta["eps"]
+
+assert horizon == 1, "This cell assumes horizon=1 by default."
+
+def inv_y(y_scaled):
+    return y_scaled * (y_max - y_min + eps) + y_min
+
+# ---------- 2) DataLoader (keep (B, T, F) for CNN-LSTM) ----------
+def to_loader(X, Y, bs=256, shuffle=True):
+    X_t = torch.from_numpy(X).float()               # (B, T, F)
+    Y_t = torch.from_numpy(Y).float().view(-1, horizon)
+    return DataLoader(TensorDataset(X_t, Y_t), batch_size=bs, shuffle=shuffle, drop_last=False)
+
+train_loader = to_loader(Xtr, Ytr, bs=256, shuffle=True)
+val_loader   = to_loader(Xval, Yval, bs=256, shuffle=False)
+test_loader  = to_loader(Xte,  Yte,  bs=256, shuffle=False)
+
+n_feat = Xtr.shape[-1]
+T = Xtr.shape[1]
+
+# ---------- 3) Define CNN-LSTM model ----------
+class CNNLSTM(nn.Module):
+    """
+    Architecture: X (B,T,F)
+      -> permute (B,F,T)
+      -> Conv1d(F->64,k=5,p=2) + ReLU + BN
+      -> Conv1d(64->64,k=3,p=1) + ReLU + BN
+      -> permute (B,T,64)
+      -> LSTM(64->64)
+      -> Linear(64->horizon)
+    """
+    def __init__(self, in_feat, conv_channels=64, lstm_hidden=64, lstm_layers=1, horizon=1):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv1d(in_channels=in_feat, out_channels=conv_channels, kernel_size=5, padding=2),
+            nn.ReLU(),
+            nn.BatchNorm1d(conv_channels),
+            nn.Conv1d(conv_channels, conv_channels, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.BatchNorm1d(conv_channels),
+        )
+        self.lstm = nn.LSTM(input_size=conv_channels, hidden_size=lstm_hidden,
+                            num_layers=lstm_layers, batch_first=True,
+                            dropout=0.0 if lstm_layers==1 else 0.2)
+        self.head = nn.Linear(lstm_hidden, horizon)
+
+    def forward(self, x):        # x: (B,T,F)
+        x = x.permute(0, 2, 1)   # -> (B,F,T)
+        h = self.conv(x)         # -> (B,C,T)
+        h = h.permute(0, 2, 1)   # -> (B,T,C)
+        out, _ = self.lstm(h)    # -> (B,T,H)
+        y = self.head(out[:, -1, :])  # take the last time step -> (B,horizon)
+        return y
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model = CNNLSTM(in_feat=n_feat, conv_channels=64, lstm_hidden=64, lstm_layers=1, horizon=horizon).to(device)
+
+# ---------- 4) Training (early stopping) ----------
+crit = nn.MSELoss()
+opt  = torch.optim.Adam(model.parameters(), lr=1e-3)
+best_val, patience, MAX_PATIENCE = float("inf"), 10, 10
+EPOCHS = 100
+
+def run_epoch(loader, train=True):
+    model.train(train)
+    tot, n = 0.0, 0
+    for xb, yb in loader:
+        xb, yb = xb.to(device), yb.to(device)
+        with torch.set_grad_enabled(train):
+            pred = model(xb)
+            loss = crit(pred, yb)
+        if train:
+            opt.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        bs = xb.size(0); tot += loss.item() * bs; n += bs
+    return tot / max(n,1)
+
+for ep in range(1, EPOCHS+1):
+    tr = run_epoch(train_loader, train=True)
+    va = run_epoch(val_loader, train=False)
+    if va < best_val - 1e-6:
+        best_val, patience = va, MAX_PATIENCE
+        torch.save(model.state_dict(), BEST_WTS)
+    else:
+        patience -= 1
+    print(f"[CNN-LSTM] Epoch {ep:03d} | train MSE {tr:.6f} | val MSE {va:.6f} | best {best_val:.6f} | patience {patience}")
+    if patience == 0:
+        print("Early stop."); break
+
+# ---------- 5) Load best weights and predict ----------
+model.load_state_dict(torch.load(BEST_WTS, map_location=device))
+model.eval()
+
+@torch.no_grad()
+def predict(loader):
+    preds, gts = [], []
+    for xb, yb in loader:
+        xb = xb.to(device)
+        pb = model(xb).cpu().numpy()
+        preds.append(pb.reshape(-1, horizon))
+        gts.append(yb.numpy().reshape(-1, horizon))
+    return np.concatenate(preds, 0), np.concatenate(gts, 0)
+
+P_tr, G_tr = predict(train_loader)
+P_va, G_va = predict(val_loader)
+P_te, G_te = predict(test_loader)
+
+# De-normalise back to kWh
+def inv(arr): return inv_y(arr)
+P_tr_kwh, G_tr_kwh = inv(P_tr), inv(G_tr)
+P_va_kwh, G_va_kwh = inv(P_va), inv(G_va)
+P_te_kwh, G_te_kwh = inv(P_te), inv(G_te)
+
+# ---------- 6) Metrics ----------
+def rmse(a,b): return float(np.sqrt(np.mean((a-b)**2)))
+def mape(a,b, eps=1e-6): 
+    return float(np.mean(np.abs((a-b) / (np.abs(b)+eps))) * 100.0)
+
+def day_mask(y, thr=None):
+    if thr is None:
+        pos = G_tr_kwh[:,0]
+        thr = max(1e-3, float(np.quantile(pos[pos>0], 0.10))) if (pos>0).any() else 0.05
+    return (y[:,0] > thr), thr
+
+def report_split(name, P, G):
+    mask, thr = day_mask(G)
+    rmse_all = rmse(P[:,0], G[:,0]); mape_all = mape(P[:,0], G[:,0])
+    if mask.any():
+        rmse_day = rmse(P[mask,0], G[mask,0])
+        mape_day = mape(P[mask,0], G[mask,0])
+    else:
+        rmse_day, mape_day = float("nan"), float("nan")
+    print(f"\n[{name}]  -- threshold for day mask ≈ {thr:.4f} kWh")
+    print(f"  All-hour:  RMSE={rmse_all:.4f} | MAPE={mape_all:.2f}%")
+    print(f"  Day-only:  RMSE={rmse_day:.4f} | MAPE={mape_day:.2f}%")
+
+print("\n===== CNN-LSTM Performance (kWh) =====")
+report_split("Train", P_tr_kwh, G_tr_kwh)
+report_split("Val",   P_va_kwh, G_va_kwh)
+report_split("Test",  P_te_kwh, G_te_kwh)
+
+# ---------- 7) Save predictions ----------
+np.savez_compressed(PREDS_NPZ,
+    P_tr=P_tr_kwh, G_tr=G_tr_kwh,
+    P_va=P_va_kwh, G_va=G_va_kwh,
+    P_te=P_te_kwh, G_te=G_te_kwh,
+    feature_cols=np.array(feature_cols, dtype=object),
+    lookback=lookback, horizon=horizon
+)
+
+print(f"\n✅ STEP 5 done:")
+print(f"  - Best weights: {BEST_WTS}")
+print(f"  - Predictions: {PREDS_NPZ}")
+print("Next I will provide Step 6 (three-panel prediction plots).")
+# =========================
+# =========================
+# STEP 6 — Three-panel prediction plots (revised: 'hour' column no longer conflicts)
+# =========================
+import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+import matplotlib.pyplot as plt
+
+DATA_DIR = Path("./prepared")
+NPZ      = DATA_DIR / "dataset_windows.npz"
+META     = DATA_DIR / "dataset_meta.json"
+REAL_PQ  = DATA_DIR / "prepared_real.parquet"
+TMY_PQ   = DATA_DIR / "prepared_tmy.parquet"
+LSTM_W   = DATA_DIR / "lstm_best.pt"
+CNN_W    = DATA_DIR / "cnn_best.pt"
+CNNLSTM_W= DATA_DIR / "cnnlstm_best.pt"
+
+assert NPZ.exists() and META.exists() and REAL_PQ.exists() and TMY_PQ.exists()
+assert LSTM_W.exists() and CNN_W.exists() and CNNLSTM_W.exists()
+
+# ---------- 1) Data and window order ----------
+npz  = np.load(NPZ, allow_pickle=True)
+Xtr, Ytr = npz["Xtr"], npz["Ytr"]
+Xval, Yval = npz["Xval"], npz["Yval"]
+Xte,  Yte  = npz["Xte"],  npz["Yte"]
+feature_cols = list(npz["feature_cols"])
+
+meta = json.loads(META.read_text(encoding="utf-8"))
+lookback = meta["lookback"]; horizon = meta["horizon"]
+splits = meta["splits"]
+N_total = int(splits["total"])
+split_tr  = int(splits["train"])
+split_val = int(splits["val"])
+y_min = meta["y_min"]; y_max = meta["y_max"]; eps = meta["eps"]
+assert horizon == 1
+
+real = pd.read_parquet(REAL_PQ)
+tmy  = pd.read_parquet(TMY_PQ)
+
+end_all = np.arange(lookback, N_total - horizon + 1)  # length 3648
+i_tr  = end_all <  split_tr
+i_val = (end_all >= split_tr) & (end_all < split_val)
+i_te  = end_all >= split_val
+
+nF = Xtr.shape[-1]
+X_all = np.empty((len(end_all), lookback, nF), dtype=np.float32)
+Y_all = np.empty((len(end_all), horizon), dtype=np.float32)
+X_all[i_tr],  Y_all[i_tr]  = Xtr, Ytr
+X_all[i_val], Y_all[i_val] = Xval, Yval
+X_all[i_te],  Y_all[i_te]  = Xte,  Yte
+
+times_all = pd.to_datetime(real["__time__"].iloc[end_all].values)
+keys_all  = real["key"].iloc[end_all].values
+
+def inv_y(z): return z * (y_max - y_min + eps) + y_min
+y_true_kwh = inv_y(Y_all)[:,0]
+
+# ---------- 2) Three models and full-sequence inference ----------
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+class LSTMModel(nn.Module):
+    def __init__(self, in_dim, hidden=64, layers=1, horizon=1):
+        super().__init__()
+        self.lstm = nn.LSTM(in_dim, hidden, layers, batch_first=True)
+        self.head = nn.Linear(hidden, horizon)
+    def forward(self, x):
+        out,_ = self.lstm(x)
+        return self.head(out[:, -1, :])
+
+class CNN1D(nn.Module):
+    def __init__(self, in_ch, horizon=1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv1d(in_ch, 64, 5, padding=2), nn.ReLU(), nn.BatchNorm1d(64),
+            nn.Conv1d(64, 64, 3, padding=1),    nn.ReLU(), nn.BatchNorm1d(64),
+            nn.Conv1d(64,128, 3, padding=1),    nn.ReLU(),
+            nn.AdaptiveAvgPool1d(1)
+        ); self.head = nn.Linear(128, horizon)
+    def forward(self, x):  # (B,F,T)
+        return self.head(self.net(x).squeeze(-1))
+
+class CNNLSTM(nn.Module):
+    def __init__(self, in_feat, conv_channels=64, lstm_hidden=64, horizon=1):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv1d(in_feat, conv_channels, 5, padding=2), nn.ReLU(), nn.BatchNorm1d(conv_channels),
+            nn.Conv1d(conv_channels, conv_channels, 3, padding=1), nn.ReLU(), nn.BatchNorm1d(conv_channels),
+        )
+        self.lstm = nn.LSTM(conv_channels, lstm_hidden, batch_first=True)
+        self.head = nn.Linear(lstm_hidden, horizon)
+    def forward(self, x):  # (B,T,F)
+        h = self.conv(x.permute(0,2,1)).permute(0,2,1)
+        out,_ = self.lstm(h)
+        return self.head(out[:, -1, :])
+
+lstm = LSTMModel(nF).to(device);     lstm.load_state_dict(torch.load(LSTM_W, map_location=device)); lstm.eval()
+cnn  = CNN1D(nF).to(device);         cnn.load_state_dict(torch.load(CNN_W, map_location=device));   cnn.eval()
+cnl  = CNNLSTM(nF).to(device);       cnl.load_state_dict(torch.load(CNNLSTM_W, map_location=device));cnl.eval()
+
+@torch.no_grad()
+def predict_full(model, X, mode):
+    xb = torch.from_numpy(X).float()
+    if mode == "cnn": xb = xb.permute(0,2,1)
+    xb = xb.to(device)
+    return inv_y(model(xb).cpu().numpy()[:,0])
+
+y_lstm = predict_full(lstm, X_all, "lstm")
+y_cnn  = predict_full(cnn,  X_all, "cnn")
+y_cnl  = predict_full(cnl,  X_all, "cnnlstm")
+
+# ---------- 3) Assemble df_pred & compute cloud proxy ----------
+df_pred = pd.DataFrame({
+    "time": times_all,
+    "key":  keys_all,
+    "actual": y_true_kwh,
+    "LSTM": y_lstm,
+    "CNN":  y_cnn,
+    "CNN-LSTM": y_cnl,
+})
+df_pred["date"] = pd.to_datetime(df_pred["time"]).dt.date
+df_pred["hour_local"] = pd.to_datetime(df_pred["time"]).dt.hour  # avoid conflict
+
+# Merge TMY (avoid 'hour' conflict)
+tmy_feat = tmy.drop(columns=[c for c in ["__time__"] if c in tmy.columns])
+df_pred = df_pred.merge(tmy_feat, on="key", how="left", suffixes=("", "_tmy"))
+
+Gh  = pd.to_numeric(df_pred.get("G(h)"), errors="coerce")
+Gbn = pd.to_numeric(df_pred.get("Gb(n)"), errors="coerce")
+cp  = (1.0 - (Gbn / (Gh + 1e-6))).clip(0,1)
+df_pred["cloud_proxy"] = cp.where(Gh > 30.0, np.nan)  # daytime only
+
+# ---------- 4) Daily stats and select three weather types ----------
+g = df_pred.groupby("date")
+day_stats = g.agg(
+    pv_peak=("actual","max"),
+    pv_energy=("actual","sum"),
+    cp_noon_med=("cloud_proxy", lambda s: np.nanmedian(s[df_pred.loc[s.index,"hour_local"].between(11,13)])),
+    cp_day_mean=("cloud_proxy","mean"),
+    cp_day_var=("cloud_proxy","var"),
+    frac_heavy=("cloud_proxy", lambda s: np.nanmean((s>0.70).astype(float))),
+    n=("actual","size"),
+).reset_index()
+
+def pick_day(df, cond, sort_col, ascending=False):
+    cand = df.loc[cond].dropna(subset=[sort_col])
+    if len(cand)==0: return None
+    return cand.sort_values(sort_col, ascending=ascending).iloc[0]["date"]
+
+sunny_day = pick_day(day_stats, (day_stats["cp_day_mean"]<=0.25), "pv_energy", ascending=False)
+full_day  = pick_day(day_stats, (day_stats["cp_day_mean"]>=0.80), "cp_day_mean", ascending=False)
+mixed_day = pick_day(day_stats, (day_stats["cp_day_mean"].between(0.40,0.75)), "cp_day_var", ascending=False)
+if pd.isna(sunny_day): sunny_day = day_stats.sort_values(["pv_energy","cp_day_mean"], ascending=[False,True]).iloc[0]["date"]
+if pd.isna(full_day):  full_day  = day_stats.sort_values(["cp_day_mean","pv_energy"], ascending=[False,True]).iloc[0]["date"]
+if pd.isna(mixed_day): mixed_day = day_stats.iloc[(day_stats["cp_day_mean"]-0.55).abs().argsort().iloc[0]]["date"]
+
+print(f"[Chosen days] Sunny={sunny_day} | Full Clouds={full_day} | Mixed={mixed_day}")
+
+# ---------- 5) Triptych plots ----------
+def plot_one(ax, day, title):
+    sub = df_pred[df_pred["date"]==day].copy()
+    t = pd.to_datetime(sub["time"])
+    ax.plot(t, sub["actual"], label="Actual", linewidth=2.0)
+    ax.plot(t, sub["LSTM"], label="LSTM", linestyle="--")
+    ax.plot(t, sub["CNN-LSTM"], label="CNN-LSTM", linestyle=":")
+    ax.plot(t, sub["CNN"], label="CNN", linestyle="-.")
+    ax.set_title(f"Predictions ({title}) — {day}")
+    ax.set_ylabel("pv (kWh)"); ax.grid(True, alpha=0.3)
+    ax2 = ax.twinx()
+    ax2.bar(t, sub["cloud_proxy"]*100.0, width=pd.Timedelta(minutes=40), alpha=0.25)
+    ax2.set_ylim(0, 100); ax2.set_ylabel("Cloud proxy (%)")
+    ax.tick_params(axis="x", rotation=45)
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 4.5), sharey=True)
+plot_one(axes[0], sunny_day, "Sunny")
+plot_one(axes[1], full_day,  "Full Clouds")
+plot_one(axes[2], mixed_day, "Mixed Clouds")
+handles, labels = axes[0].get_legend_handles_labels()
+fig.legend(handles, labels, loc="lower center", ncol=4, frameon=False)
+fig.tight_layout(rect=[0,0.08,1,1])
+
+png_path = DATA_DIR / "predictions_triptych.png"
+svg_path = DATA_DIR / "predictions_triptych.svg"
+fig.savefig(png_path, dpi=180)
+fig.savefig(svg_path)
+plt.show()
+print(f"Saved: {png_path} / {svg_path}")
+
+# ---------- 6) Metrics table ----------
+def summarize_day(day, sunny_energy, sunny_peak):
+    sub = df_pred[df_pred["date"]==day].copy()
+    if sub.empty:
+        return dict(type="", pv_peak=np.nan, pv_energy=np.nan, cp_noon_med=np.nan,
+                    cp_day_var=np.nan, frac_heavy=np.nan, peak_vs_sunny=np.nan, energy_vs_sunny=np.nan)
+    hours = pd.to_datetime(sub["time"]).dt.hour
+    cp = sub["cloud_proxy"].values
+    pv = sub["actual"].values
+    return dict(
+        pv_peak = float(np.nanmax(pv)),
+        pv_energy = float(np.nansum(pv)),
+        cp_noon_med = float(np.nanmedian(cp[hours.between(11,13)])),
+        cp_day_var  = float(np.nanvar(cp)),
+        frac_heavy  = float(np.nanmean((cp>0.70).astype(float))),
+        peak_vs_sunny   = float(np.nanmax(pv) / max(sunny_peak, 1e-6)),
+        energy_vs_sunny = float(np.nansum(pv) / max(sunny_energy, 1e-6)),
+    )
+
+sunny_stats = summarize_day(sunny_day, 1, 1)
+sunny_energy, sunny_peak = sunny_stats["pv_energy"], sunny_stats["pv_peak"]
+
+rows = []
+for day, tname in [(sunny_day,"Sunny"), (full_day,"Full"), (mixed_day,"Mixed")]:
+    m = summarize_day(day, sunny_energy, sunny_peak); m["type"] = tname; rows.append(m)
+
+summary_df = pd.DataFrame(rows)[["type","pv_peak","pv_energy","cp_noon_med","cp_day_var",
+                                 "frac_heavy","peak_vs_sunny","energy_vs_sunny"]]
+print("\n[Summary]"); print(summary_df)
+csv_path = DATA_DIR / "triptych_metrics.csv"
+summary_df.to_csv(csv_path, index=False)
+print(f"Saved CSV: {csv_path}")
+# === Metrics overview bar charts (RMSE instead of MSE) ===
+# Input: prepared/metrics_bipv.csv, prepared/metrics_pvgis.csv
+# Output: prepared/fig_bipv_metrics_rmse.png, prepared/fig_pvgis_metrics_rmse.png
+
+from pathlib import Path
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+DATA = Path("./prepared")
+csv_bipv  = DATA / "metrics_bipv.csv"   # real data
+csv_pvgis = DATA / "metrics_pvgis.csv"  # PVGIS target
+
+assert csv_bipv.exists(),  f"Not found {csv_bipv}"
+assert csv_pvgis.exists(), f"Not found {csv_pvgis}"
+
+def load_metrics(p):
+    df = pd.read_csv(p, index_col="model")
+    # Compatibility with older files: if only MSE_* exists, convert to RMSE_*
+    if "RMSE_all" not in df.columns and "MSE_all" in df.columns:
+        df["RMSE_all"] = np.sqrt(pd.to_numeric(df["MSE_all"], errors="coerce"))
+        df["RMSE_day"] = np.sqrt(pd.to_numeric(df["MSE_day"], errors="coerce"))
+    cols = ["R2_all","RMSE_all","MAPE_all","R2_day","RMSE_day","MAPE_day"]
+    # Some columns may be strings; cast to float
+    df = df[cols].astype(float)
+    # Model order
+    order = [m for m in ["LSTM","CNN","CNN-LSTM"] if m in df.index]
+    return df.loc[order]
+
+def plot_dataset(df, title, out_png):
+    models = df.index.tolist()
+    fig, axes = plt.subplots(2, 3, figsize=(13, 7))
+    fig.suptitle(title, fontsize=14, y=0.98)
+
+    def annotate(ax, fmt="{:.2f}", pad_frac=0.04):
+        ymin, ymax = ax.get_ylim()
+        rng = max(ymax - ymin, 1e-9)
+        for r in ax.patches:
+            h  = r.get_height()
+            dy = pad_frac * rng
+            y  = h + (dy if h >= 0 else -dy)
+            ax.text(r.get_x()+r.get_width()/2, y, fmt.format(h),
+                    ha="center", va=("bottom" if h>=0 else "top"), fontsize=9)
+
+    panels = [
+        ("R2_all",  "R² (All)",   "score", None),
+        ("RMSE_all","RMSE (All)", "kWh",   0),
+        ("MAPE_all","MAPE% (All)","%",     0),
+        ("R2_day",  "R² (Day)",   "score", None),
+        ("RMSE_day","RMSE (Day)", "kWh",   0),
+        ("MAPE_day","MAPE% (Day)","%",     0),
+    ]
+
+    for ax, (col, ttl, yl, bottom0) in zip(axes.flatten(), panels):
+        s = df[col]
+        s.plot(kind="bar", ax=ax, width=0.65, color="#1f77b4", rot=0)
+        ax.set_title(ttl); ax.set_ylabel(yl)
+        ax.set_xticklabels(models, rotation=0, ha="center")
+        if bottom0 == 0:
+            ax.set_ylim(bottom=0)
+        ax.grid(axis="y", alpha=0.25)
+        annotate(ax, fmt="{:.2f}")
+
+    fig.tight_layout(rect=[0,0,1,0.95])
+    fig.savefig(out_png, dpi=180)
+    plt.show()
+    print("Saved ->", out_png)
+
+# Real data (actual / BIPV)
+df_bipv = load_metrics(csv_bipv)
+plot_dataset(df_bipv, "BIPV (real-life) dataset — Model accuracy on Test split", DATA/"fig_bipv_metrics_rmse.png")
+
+# PVGIS target
+df_pvgis = load_metrics(csv_pvgis)
+plot_dataset(df_pvgis, "PVGIS dataset — Model accuracy on Test split", DATA/"fig_pvgis_metrics_rmse.png")
